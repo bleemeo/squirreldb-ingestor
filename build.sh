@@ -34,6 +34,8 @@ if [ -z "${SQUIRRELDB_INGESTOR_BUILDX_OPTION}" ]; then
    SQUIRRELDB_INGESTOR_BUILDX_OPTION="-t squirreldb-ingestor:latest --load"
 fi
 
+export SQUIRRELDB_INGESTOR_VERSION
+
 COMMIT=`git rev-parse --short HEAD || echo "unknown"`
 
 # goreleaser needs tags to compute the version and the changelog. Use the
@@ -69,6 +71,7 @@ else
       -v $(pwd):/src -w /src ${GO_MOUNT_CACHE} \
       -v /var/run/docker.sock:/var/run/docker.sock \
       --entrypoint '' \
+      -e SQUIRRELDB_INGESTOR_VERSION \
       -e GORELEASER_PREVIOUS_TAG="${GORELEASER_PREVIOUS_TAG}" \
       -e GORELEASER_CURRENT_TAG="${GORELEASER_CURRENT_TAG}" \
       goreleaser/goreleaser:${GORELEASER_VERSION} \
