@@ -1,0 +1,321 @@
+# Continuous integration for SquirrelDB Ingestor on a forge speaking GitLab CI.
+#
+# What runs when:
+#
+#   branch, pull request  the tests and the linter, as lint.sh does, the
+#                         dependency checks, every target built with
+#                         goreleaser, as build.sh does, and the Docker
+#                         image for the three architectures it carries,
+#                         built and kept nowhere: only its layer cache
+#                         goes to the registry
+#   push to main          the same, then the image pushed as :main and
+#                         :main-<commit date>-<short sha> once the checks
+#                         passed
+#   manual, on main       release:cut tags the commit with the version,
+#                         date -u +%y.%m.%d.%H%M%S (26.12.14.075258)
+#   release tag           the same checks and build, the binaries stamped
+#                         with the tag, then the image pushed as :<tag>
+#                         and :latest
+#
+# Every job starts as soon as what it reads exists, and every Go job keeps
+# a build cache of its own, so that a push compiles what changed and
+# `go test` replays the results of the packages it did not touch.
+#
+# Setting it up, once:
+#
+#   - Protect `main` and the tag pattern `2*` (Repository settings >
+#     Branch permissions). The tag pattern takes "all changes", exempting
+#     the account whose personal token is RELEASE_TOKEN, so that
+#     release:cut can still create the tag.
+#   - RELEASE_TOKEN, a masked, protected variable on the repository, for
+#     release:cut alone: a personal access token with write on the
+#     repository, since the job token never creates a tag. Without it, a
+#     release is tagged by hand:
+#
+#       v=$(date -u +%y.%m.%d.%H%M%S)
+#       git tag -a "$v" -m "Release $v" && git push origin "$v"
+
+stages: [check, build, package, release]
+
+workflow:
+  name: "$PIPELINE_NAME"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{6}$/
+      variables:
+        PIPELINE_NAME: "Release $CI_COMMIT_TAG"
+    # A tag that is not a release has nothing to build.
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: always
+      variables:
+        PIPELINE_NAME: "$CI_COMMIT_TITLE"
+  # A newer push stops the run of the commit before it: nobody merges the
+  # commit before last.
+  auto_cancel:
+    on_new_commit: interruptible
+
+default:
+  interruptible: true
+
+# The conditions the jobs below are built from, named once. A template
+# (its name starts with a dot) never runs; the anchors are plain YAML.
+.conditions:
+  rules:
+    # Release tags are the version build.sh writes,
+    # date -u +%y.%m.%d.%H%M%S: 26.12.14.075258.
+    - &release-tag
+      if: $CI_COMMIT_TAG =~ /^[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{6}$/
+    - &main-push
+      if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+
+# The Go caches. The modules are shared by every Go job and written by the
+# tests alone; the build cache is the job's own, under CACHE_NAME: what the
+# race detector compiles is of no use to goreleaser, and one cache for all
+# of them would be rewritten by whichever job finished last.
+.go:
+  variables:
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+    GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
+    GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.cache/golangci-lint
+  cache:
+    - key: go-mod
+      paths: [.cache/go-mod]
+      policy: pull
+    # Kept whatever the job's outcome: a failing test does not make what
+    # was compiled wrong, and `go test` only replays the tests that passed.
+    - key: go-$CACHE_NAME
+      paths: [.cache/go-build, .cache/golangci-lint]
+      when: always
+  before_script:
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+
+# The tests, which also need their files to keep a date. `go test`
+# replays a package's result only if the files its tests opened are as
+# they were, by size and date, and a fresh clone dates every file now.
+# Each tracked file gets the date of the last commit that changed it,
+# which only an actual change moves.
+.go-test:
+  extends: .go
+  image: docker.io/golangci/golangci-lint:v2.16.0
+  needs: []
+  before_script:
+    - !reference [.go, before_script]
+    - >-
+      git -c core.quotepath=off log --format='T %ct' --name-only --no-renames HEAD
+      | awk '/^T /{t=substr($0,3); next} NF && !seen[$0]++ {print t "\t" $0}'
+      | while IFS="$(printf '\t')" read -r t f; do if [ -f "$f" ]; then touch -m -d "@$t" "$f"; fi; done
+
+test:
+  stage: check
+  extends: .go-test
+  variables:
+    CACHE_NAME: test
+  cache:
+    # The one job that writes the modules: the others read them.
+    - key: go-mod
+      paths: [.cache/go-mod]
+    - key: go-$CACHE_NAME
+      paths: [.cache/go-build]
+      when: always
+  script:
+    - go run gotest.tools/gotestsum@v1.13.0 --junitfile report.xml -- ./...
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+
+# The race detector, apart: beside the tests it takes another runner
+# rather than following them on the same one.
+test-race:
+  stage: check
+  extends: .go-test
+  variables:
+    CACHE_NAME: race
+  script:
+    - go test -race -short ./...
+
+# lint.sh's linter, for the platform it lints.
+lint:
+  stage: check
+  extends: .go
+  image: docker.io/golangci/golangci-lint:v2.16.0
+  needs: []
+  variables:
+    CACHE_NAME: lint
+    GOOS: linux
+    GOARCH: amd64
+  script:
+    - golangci-lint run
+
+# The vulnerabilities of the dependencies the lock files name, as SARIF:
+# a pull request shows those it brings, on the line of its lock file, and
+# the merge check "No new security findings" can hold it on them. Every
+# push to main is scanned too, which is what a pull request is compared
+# with. The images themselves are the forge's to scan (Administration >
+# Server settings > Scan the registry's images).
+dependency-scan:
+  stage: check
+  image:
+    name: aquasec/trivy:0.76.1
+    entrypoint: [""]
+  needs: []
+  variables:
+    TRIVY_CACHE_DIR: .cache/trivy
+    TRIVY_NO_PROGRESS: "true"
+  # The vulnerability database, kept between runs.
+  cache:
+    key: trivy
+    paths: [.cache/trivy]
+    when: always
+  script:
+    - trivy fs --scanners vuln --skip-dirs .cache --format sarif --output trivy.sarif .
+  artifacts:
+    when: always
+    reports:
+      sarif: trivy.sarif
+
+# What of the Go dependencies' vulnerabilities the code actually calls,
+# as SARIF: govulncheck says HIGH for a vulnerable function called, and
+# LOW for a vulnerable module nobody calls.
+govulncheck:
+  extends: .go
+  stage: check
+  image: docker.io/golangci/golangci-lint:v2.16.0
+  needs: []
+  variables:
+    CACHE_NAME: govulncheck
+  script:
+    - go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -format sarif ./... > govulncheck.sarif
+  artifacts:
+    when: always
+    reports:
+      sarif: govulncheck.sarif
+
+# build.sh's goreleaser run, in the image and at the version build.sh
+# uses, tests skipped (they run once, above).
+build:
+  stage: build
+  extends: .go
+  image:
+    name: docker.io/goreleaser/goreleaser:v2.20.6
+    entrypoint: [""]
+  needs: []
+  variables:
+    CACHE_NAME: build
+    CGO_ENABLED: "0"
+    GORELEASER_PREVIOUS_TAG: 0.1.0
+    GORELEASER_CURRENT_TAG: 0.1.1
+  script:
+    # A release is the version its tag names. Otherwise, the version as
+    # build.sh writes it (date -u +%y.%m.%d.%H%M%S), from the pipeline's
+    # creation time: the same in every job of a pipeline.
+    - export SQUIRRELDB_INGESTOR_VERSION="$(echo "$CI_PIPELINE_CREATED_AT" | sed -E 's/^20([0-9]{2})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2}).*/\1.\2.\3.\4\5\6/')"
+    - if [ -n "${CI_COMMIT_TAG:-}" ]; then export SQUIRRELDB_INGESTOR_VERSION="$CI_COMMIT_TAG"; fi
+    - echo "SquirrelDB Ingestor $SQUIRRELDB_INGESTOR_VERSION"
+    - goreleaser check
+    - goreleaser --clean --snapshot --parallelism 2
+    - echo "$SQUIRRELDB_INGESTOR_VERSION" > dist/VERSION
+  artifacts:
+    paths:
+      - dist/VERSION
+      - dist/checksums.txt
+      - dist/squirreldb-ingestor_*/squirreldb-ingestor*
+    expire_in: 1 week
+
+# The image, for the three architectures the Dockerfile copies a binary
+# for, into the forge's registry. ARM as v7: the distroless base has no
+# arm/v6 variant, and the GOARM=6 binary runs there as it is; the image
+# published so far was arm/v7 too.
+.image:
+  stage: package
+  build:
+    context: .
+    platforms: [linux/amd64, linux/arm64/v8, linux/arm/v7]
+    push: true
+    cache: true
+
+# A branch's image is built, to check that the Dockerfile still builds,
+# and kept nowhere: only its layers go to the cache. The registry holds
+# the images of main and of the releases alone.
+docker-image:
+  extends: .image
+  needs: [build]
+  # Neither main nor a release: those have theirs below.
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      when: never
+    - when: on_success
+  build:
+    tags:
+      - $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG
+    push: false
+
+# main's image, once the checks passed: :main follows main, and
+# main-<commit date>-<short sha> pins the commit, the date first so that
+# the tags sort in the order they were made.
+image:main:
+  extends: .image
+  needs: [build, test, test-race, lint]
+  interruptible: false
+  rules:
+    - *main-push
+  build:
+    tags:
+      - $CI_REGISTRY_IMAGE:main
+      - $CI_REGISTRY_IMAGE:main-$CI_COMMIT_STAMP-$CI_COMMIT_SHORT_SHA
+    # BuildKit's attestations, in the image's index: its SBOM per
+    # platform and how it was built. They travel wherever the whole index
+    # is copied, and the forge shows the SBOM on the tag.
+    sbom: true
+    provenance: max
+
+# A release's image: the tag itself, and latest, which follows releases
+# rather than main.
+image:release:
+  extends: .image
+  needs: [build, test, test-race, lint]
+  interruptible: false
+  rules:
+    - *release-tag
+  build:
+    tags:
+      - $CI_REGISTRY_IMAGE:$CI_COMMIT_TAG
+      - $CI_REGISTRY_IMAGE:latest
+    # BuildKit's attestations, in the image's index: its SBOM per
+    # platform and how it was built. They travel wherever the whole index
+    # is copied, and the forge shows the SBOM on the tag.
+    sbom: true
+    provenance: max
+
+# Pressing this on a green main tags the commit with the version, the
+# time of the press as build.sh writes it (date -u +%y.%m.%d.%H%M%S); the
+# tag's pipeline then builds and publishes the release. Tags are created
+# through the API because the job token cannot push one: RELEASE_TOKEN
+# can (see the header).
+release:cut:
+  stage: release
+  image: docker.io/library/alpine:3.24
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      when: manual
+  needs: [test, test-race, lint]
+  interruptible: false
+  # Two people pressing it at once would each cut a release.
+  resource_group: release
+  script:
+    - 'if [ -z "${RELEASE_TOKEN:-}" ]; then echo "RELEASE_TOKEN is not set: see the header of .codehearth-ci.yml" >&2; exit 2; fi'
+    - apk add --no-cache curl jq >/dev/null
+    - TAG="$(date -u +%y.%m.%d.%H%M%S)"
+    # The tag names the job that cut it: the token that creates it belongs
+    # to nobody in particular, and the forge records who started the job.
+    - 'MESSAGE="$(printf ''Release %s\n\nReleased-from-job: %s'' "$TAG" "$CI_JOB_ID")"'
+    - >-
+      curl -fsS -X POST
+      -H "Authorization: Bearer $RELEASE_TOKEN"
+      -H "Content-Type: application/json"
+      -d "$(jq -n --arg name "$TAG" --arg sha "$CI_COMMIT_SHA" --arg msg "$MESSAGE" '{name: $name, startPoint: $sha, message: $msg}')"
+      "$CI_SERVER_URL/rest/api/1.0/projects/$CI_GROUP_KEY/repos/$CI_PROJECT_NAME/tags"
+      >/dev/null
+    - echo "Tagged $CI_COMMIT_SHORT_SHA as $TAG; its pipeline builds the release."

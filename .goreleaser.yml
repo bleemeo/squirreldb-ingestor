@@ -1,8 +1,8 @@
 version: 2
 project_name: squirreldb-ingestor
 snapshot:
-  # Our version is based on the date.
-  version_template: '{{ time "06.01.02.150405" }}'
+  # Our version is the date, set by build.sh or by the CI (or the release tag).
+  version_template: '{{ .Env.SQUIRRELDB_INGESTOR_VERSION }}'
 before:
   hooks:
     - go mod download
