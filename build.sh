@@ -2,7 +2,7 @@
 
 set -e
 
-GORELEASER_VERSION="v2.18.0"
+GORELEASER_VERSION="v2.20.6"
 USER_UID=$(id -u)
 
 case "$1" in
