@@ -96,7 +96,7 @@ default:
 # which only an actual change moves.
 .go-test:
   extends: .go
-  image: docker.io/golangci/golangci-lint:v2.13.2
+  image: docker.io/golangci/golangci-lint:v2.16.0
   needs: []
   before_script:
     - !reference [.go, before_script]
@@ -138,7 +138,7 @@ test-race:
 lint:
   stage: check
   extends: .go
-  image: docker.io/golangci/golangci-lint:v2.13.2
+  image: docker.io/golangci/golangci-lint:v2.16.0
   needs: []
   variables:
     CACHE_NAME: lint
@@ -180,7 +180,7 @@ dependency-scan:
 govulncheck:
   extends: .go
   stage: check
-  image: docker.io/golangci/golangci-lint:v2.13.2
+  image: docker.io/golangci/golangci-lint:v2.16.0
   needs: []
   variables:
     CACHE_NAME: govulncheck
@@ -197,7 +197,7 @@ build:
   stage: build
   extends: .go
   image:
-    name: docker.io/goreleaser/goreleaser:v2.18.0
+    name: docker.io/goreleaser/goreleaser:v2.20.6
     entrypoint: [""]
   needs: []
   variables:
