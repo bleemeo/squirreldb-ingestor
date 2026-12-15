@@ -223,12 +223,14 @@ build:
     expire_in: 1 week
 
 # The image, for the three architectures the Dockerfile copies a binary
-# for, into the forge's registry.
+# for, into the forge's registry. ARM as v7: the distroless base has no
+# arm/v6 variant, and the GOARM=6 binary runs there as it is; the image
+# published so far was arm/v7 too.
 .image:
   stage: package
   build:
     context: .
-    platforms: [linux/amd64, linux/arm64/v8, linux/arm/v6]
+    platforms: [linux/amd64, linux/arm64/v8, linux/arm/v7]
     push: true
     cache: true
 
